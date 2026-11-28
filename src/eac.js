@@ -22,9 +22,11 @@
  */
 
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import https from 'node:https'
 import http from 'node:http'
 import path from 'node:path'
+import tls from 'node:tls'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { Readable } from 'node:stream'
@@ -33,9 +35,80 @@ import { Readable } from 'node:stream'
 import { ReadableStream } from 'node:stream/web'
 import { CODE, UpstreamError, classifyFailure, classifyStreamFailure, readHead, readSse, replayStream, sniffBody, transportCause } from './http.js'
 import { readEacUser } from './eac-user.js'
+import { openTunnel } from './egress.js'
 
 const LISTING_TIMEOUT_MS = 15000
 const TURN_TIMEOUT_MS = 300000
+
+/**
+ * The private root Caddy issued for the replacement gateway. The endpoint is
+ * an IP literal, so there is no public name or public chain to validate; this
+ * one root is the trust anchor, and the leaf is still verified against it.
+ *
+ * Kept as a request option (`ca`) rather than `NODE_EXTRA_CA_CERTS`: the
+ * environment variable is process-wide and would also relax the free lane and
+ * every other TLS client, while this anchor belongs to the EAC gateway alone.
+ * Passing `ca` replaces Node's default public root list for this request, so
+ * the pinned root is appended to `tls.rootCertificates` — the old public
+ * endpoint keeps working through the transition, and a private root is still
+ * the only addition.
+ *
+ * The PEM lives here rather than in a new shipped `assets/` file: the release
+ * set is at 80 files, and the 1.3.1 / 2.5.9 upgraders reject a manifest above
+ * 80 (`MAX_FILES`); one extra file would strand those installs. Embedding also
+ * keeps every distribution mode (npm tarball, standalone ZIP, desktop
+ * resources) from silently omitting the anchor.
+ */
+const EAC_ROOT_CA_PEM = `-----BEGIN CERTIFICATE-----
+MIIBpDCCAUqgAwIBAgIRAJqZlwxvOJsdnT8seZoNg/IwCgYIKoZIzj0EAwIwMDEu
+MCwGA1UEAxMlQ2FkZHkgTG9jYWwgQXV0aG9yaXR5IC0gMjAyNiBFQ0MgUm9vdDAe
+Fw0yNjExMjUxMjE1MjVaFw0zNjEwMDMxMjE1MjVaMDAxLjAsBgNVBAMTJUNhZGR5
+IExvY2FsIEF1dGhvcml0eSAtIDIwMjYgRUNDIFJvb3QwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAAR0vIplyzGyjBLXAWVjQk1CWI2iVLExQqAHa1+AsiEndtUhnJM8
+mtJHTvaHdA23MJiSiY3WWsbp2tDLNRSux9hPo0UwQzAOBgNVHQ8BAf8EBAMCAQYw
+EgYDVR0TAQH/BAgwBgEB/wIBATAdBgNVHQ4EFgQUUdX/Tfmu61OZYLo2WUKapbAQ
+pdcwCgYIKoZIzj0EAwIDSAAwRQIgB1EAFZem1xf2xoFw5f19GJtap/agoZQsNC/L
+3Pse5e4CIQDTx8T7LyzxgXuVoFpMeEWPzC+QnxpU/1VHXOwitGmMIQ==
+-----END CERTIFICATE-----
+`
+const EAC_ROOT_CA_FINGERPRINT256 = '9B:68:F3:19:32:19:0F:93:29:27:6E:86:9D:52:9F:BB:18:08:AA:E4:E5:A7:A0:A7:FB:83:15:81:94:88:6D:28'
+let eacRootCa
+
+/**
+ * Read and pin the shipped root CA. Missing, unreadable, non-CA or
+ * fingerprint-mismatched material is a hard failure: the lane must not fall
+ * back to the public trust store, and it must never trust a leaf certificate.
+ *
+ * Exported so the offline suite can exercise the failure paths without a
+ * network or a real certificate rotation.
+ */
+export function loadEacRootCa(file) {
+  let bytes
+  if (file === undefined) {
+    if (EAC_ROOT_CA_PEM.trim() === '') throw new UpstreamError('EAC trust store missing: the embedded root CA is empty; refusing to connect to the EAC gateway', CODE.transport)
+    bytes = Buffer.from(EAC_ROOT_CA_PEM, 'utf8')
+  } else {
+    try { bytes = fs.readFileSync(file) } catch {
+      throw new UpstreamError('EAC trust store missing: the supplied root CA is unreadable; refusing to connect to the EAC gateway', CODE.transport)
+    }
+  }
+  let certificate
+  try { certificate = new crypto.X509Certificate(bytes) } catch {
+    throw new UpstreamError(`EAC trust store invalid: the ${file === undefined ? 'embedded' : 'supplied'} root CA is not a PEM certificate`, CODE.transport)
+  }
+  if (certificate.ca !== true) {
+    throw new UpstreamError('EAC trust store invalid: the shipped certificate is a leaf, not a root CA', CODE.transport)
+  }
+  if (certificate.fingerprint256.toUpperCase() !== EAC_ROOT_CA_FINGERPRINT256) {
+    throw new UpstreamError('EAC trust store rejected: the shipped root CA fingerprint does not match the pinned value', CODE.transport)
+  }
+  return bytes
+}
+
+function eacTrustCa() {
+  eacRootCa ??= loadEacRootCa()
+  return [...tls.rootCertificates, eacRootCa]
+}
 
 /**
  * Test seam: the offline suite drives this lane through a fetch-shaped stub
@@ -46,7 +119,6 @@ const TURN_TIMEOUT_MS = 300000
  */
 export const lane = { fetch: null, proxy: undefined }
 
-const proxyDispatchers = new Map()
 let windowsProxy
 let windowsProxyAt = 0
 
@@ -120,36 +192,6 @@ async function proxyFor(target) {
   return config === null ? null : supportedProxy(windowsProxyFor(target, config))
 }
 
-// The proxy path needs undici's proxy-aware dispatcher. undici ships only as a
-// dev dependency (the DSH host does not hand it to every plugin), so it loads
-// on first proxy use. A configured proxy without it must fail loudly instead
-// of silently falling back to a direct connection — that would leak the signed
-// bytes (and the user's address) past the proxy they asked for.
-let undiciModule
-async function loadUndici() {
-  if (undiciModule === undefined) {
-    try { undiciModule = await import('undici') } catch { undiciModule = null }
-  }
-  return undiciModule
-}
-
-async function dispatcherFor(address) {
-  const url = new URL(String(address).includes('://') ? String(address) : `http://${address}`)
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`unsupported EAC proxy protocol ${url.protocol}`)
-  const mod = await loadUndici()
-  if (mod === null) {
-    throw new UpstreamError(
-      `an EAC proxy is configured (${url.host}) but undici is unavailable in this host; install undici or clear the proxy`,
-      CODE.transport,
-    )
-  }
-  const key = url.href
-  if (!proxyDispatchers.has(key)) {
-    proxyDispatchers.set(key, new mod.EnvHttpProxyAgent({ httpProxy: key, httpsProxy: key, noProxy: '' }))
-  }
-  return proxyDispatchers.get(key)
-}
-
 /**
  * Test seam for the per-user authorization token (src/eac-user.js), same
  * convention as `lane`: `undefined` reads the file, any other value —
@@ -194,26 +236,53 @@ async function laneFetch(url, { method = 'GET', headers = {}, body = undefined, 
   const target = new URL(url)
   const proxy = await proxyFor(target)
   if (signal?.aborted === true) throw new UpstreamError('request aborted', CODE.aborted)
-  if (proxy) {
-    if ((await loadUndici()) === null) {
-      throw new UpstreamError(
-        `an EAC proxy is configured (${new URL(proxy).host}) but undici is unavailable in this host; install undici or clear the proxy`,
-        CODE.transport,
-      )
+  const proxyUrl = proxy ? new URL(proxy.includes('://') ? proxy : `http://${proxy}`) : null
+  const forward = proxyUrl?.protocol === 'http:' && target.protocol === 'http:'
+  let agent
+  if (proxyUrl && !forward) {
+    let socket
+    const abortDial = () => socket?.destroy()
+    signal?.addEventListener('abort', abortDial, { once: true })
+    try {
+      socket = await openTunnel(target, { kind: 'url', url: proxyUrl }, pending => {
+        socket = pending
+        if (signal?.aborted) abortDial()
+      }, target.protocol === 'https:' ? { ca: eacTrustCa() } : undefined)
+      if (signal?.aborted) {
+        socket.destroy()
+        throw new UpstreamError('request aborted', CODE.aborted)
+      }
+      agent = new http.Agent({ keepAlive: false })
+      agent.createConnection = () => socket
+    } catch (error) {
+      if (signal?.aborted) throw new UpstreamError('request aborted', CODE.aborted)
+      throw error
+    } finally {
+      signal?.removeEventListener('abort', abortDial)
     }
-    return (await loadUndici()).fetch(target, {
-      method, headers, body, signal, redirect: 'manual', dispatcher: await dispatcherFor(proxy),
-    })
   }
   return new Promise((resolve, reject) => {
-    const transport = target.protocol === 'http:' ? http : https
+    const endpoint = forward ? proxyUrl : target
+    const transport = agent || endpoint.protocol === 'http:' ? http : https
+    const proxyAuth = forward && proxyUrl.username !== ''
+      ? 'Basic ' + Buffer.from(`${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`).toString('base64')
+      : undefined
     const request = transport.request({
-      protocol: target.protocol,
-      hostname: target.hostname,
-      port: target.port || (target.protocol === 'http:' ? 80 : 443),
-      path: target.pathname + target.search,
+      hostname: endpoint.hostname,
+      port: endpoint.port || (endpoint.protocol === 'http:' ? 80 : 443),
+      path: forward ? target.href : target.pathname + target.search,
       method,
-      headers: body !== undefined ? { ...headers, 'content-length': Buffer.byteLength(body, 'utf8') } : headers,
+      agent: agent ?? (forward ? false : undefined),
+      // Direct HTTPS only. A tunnel from src/egress.js has already completed
+      // its TLS handshake before the socket reaches this agent, so `ca` here
+      // would be ignored there; the direct path is the one this anchor guards.
+      ...(transport === https ? { ca: eacTrustCa() } : {}),
+      headers: {
+        ...headers,
+        ...proxyUrl ? { host: target.host } : {},
+        ...proxyAuth ? { 'proxy-authorization': proxyAuth } : {},
+        ...body === undefined ? {} : { 'content-length': Buffer.byteLength(body, 'utf8') },
+      },
     }, response => {
       resolve({
         ok: response.statusCode >= 200 && response.statusCode < 300,
@@ -232,7 +301,7 @@ async function laneFetch(url, { method = 'GET', headers = {}, body = undefined, 
       })
     })
     request.on('error', reject)
-    const abort = () => request.destroy(new Error('The operation was aborted'))
+    const abort = () => request.destroy(new UpstreamError('request aborted', CODE.aborted))
     signal?.addEventListener('abort', abort, { once: true })
     request.on('close', () => signal?.removeEventListener?.('abort', abort))
     if (body !== undefined) request.write(body, 'utf8')
@@ -358,7 +427,34 @@ export async function postSealedStreamed({ credential, body, signal, onData, tim
   const shape = sniffBody(head.text)
   if (shape === 'empty') throw new UpstreamError('model stream returned no body', CODE.empty)
   if (shape === 'sse') {
-    await readSse(replayStream(head), onData, signal, timeoutMs)
+    // A stalled turn must say *why* it stopped (issue #433). The lane has no
+    // 60s cutoff any more — the only bound is the idle deadline — so when that
+    // deadline fires the user otherwise sees a bare "timeout" with no way to
+    // tell a silent upstream from a keepalive-only stream from a slow model.
+    // Count what actually arrived and report it.
+    const seen = { frames: 0, content: 0 }
+    const observe = text => {
+      seen.frames += 1
+      if (typeof text === 'string' && text !== '') seen.content += 1
+      onData(text)
+    }
+    try {
+      await readSse(replayStream(head), observe, signal, timeoutMs)
+    } catch (error) {
+      if (error?.code === CODE.timeout || error?.code === 'TIMEOUT') {
+        const detail = seen.frames === 0
+          ? 'the upstream accepted the request and then sent nothing at all'
+          : seen.content === 0
+            ? `the upstream sent ${seen.frames} keepalive frame(s) and no content`
+            : `the upstream sent ${seen.content} content frame(s) and then stopped`
+        throw new UpstreamError(
+          `EAC turn made no progress for ${Math.round(timeoutMs / 1000)}s — ${detail}. The lane has no fixed cutoff; this is the idle deadline, so the request was still open and simply produced nothing.`,
+          CODE.timeout,
+          { ...(error.providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs: error.providerRetryAfterMs }) },
+        )
+      }
+      throw error
+    }
     return { status: response.status }
   }
 
