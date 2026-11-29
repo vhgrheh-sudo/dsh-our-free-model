@@ -52,6 +52,8 @@ import {
   QUEUE_BUSINESS_CODE,
   QUEUE_MAX_ATTEMPTS,
   QUEUE_MAX_DELAY_MS,
+  hasPricingHint,
+  hasPricingHintText,
   isBillingBusinessCode,
   isQueueBusinessCode,
   looksLikeBillingError,
@@ -79,6 +81,8 @@ export {
   QUEUE_BUSINESS_CODE as QODER_QUEUE_CODE,
   QUEUE_MAX_ATTEMPTS as QODER_QUEUE_MAX_ATTEMPTS,
   QUEUE_MAX_DELAY_MS as QODER_QUEUE_MAX_DELAY_MS,
+  hasPricingHint,
+  hasPricingHintText,
   isBillingBusinessCode,
   isQueueBusinessCode,
   looksLikeBillingError,
@@ -102,10 +106,15 @@ export {
 function isQuotaExceededError(error: unknown): boolean {
   if (error instanceof LlmError) {
     if (error.code === 'QUOTA_EXCEEDED' || error.code === 'QUOTA') return true
+    // 额度耗尽也可能以「带购买引导的错误对象」出现（`pricingUrl`，issue #721）。
+    // 通用层已把它归成 QUOTA_EXCEEDED，但别的错误源可能只把原始 JSON 塞进
+    // message，所以两条路都认。
+    if (hasPricingHint((error as LlmError & { body?: unknown }).body)) return true
+    if (hasPricingHintText(error.message)) return true
   }
   if (error instanceof Error) {
     // 仅在**没有**更精确的 code 时用文案兜底（避免把正常文本误判）
-    if (!(error instanceof LlmError)) return looksLikeBillingError(error.message)
+    if (!(error instanceof LlmError)) return looksLikeBillingError(error.message) || hasPricingHintText(error.message)
   }
   return false
 }
@@ -766,33 +775,39 @@ export class QoderAdapter extends LlmAdapter {
         metadata: { ...this.product.clientMetadata },
         host: this.product.encryptedInferBase,
       })
-      return client.prepareInfer({
-        modelKey: options.model,
-        userText,
-        ...(systemText !== undefined ? { systemText } : {}),
-        isReasoning: fallback?.supportsThinking ?? false,
-        history,
-        // 工具定义：这是模型**唯一**能学到函数 schema 的通道，
-        // 缺了它模型只能用正文 XML 臆造调用（真实缺陷）。
-        tools,
-        ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
-        ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
-        ...(fallback?.supportsImage !== undefined ? { isVl: fallback.supportsImage } : {}),
-        // 官方 `model_config` 的 display_name / max_input_tokens 必须带上。
-        ...(fallback?.name !== undefined ? { displayName: fallback.name } : {}),
-        ...(fallback?.contextWindow !== undefined ? { maxInputTokens: fallback.contextWindow } : {}),
-        // ⚠️ **`business` 必填**，否则服务端把请求路由到错误的后端节点。
-        //
-        // 实测（2026-09-20）：不带 `business` 时 `qfmodel`（Qwen3.8-Flash）
-        // 恒落到故障节点 `oa_qwen-plus-2025-04-28` 并返回
-        // `[FAIL]node:... msg:Execution failed`；补上 `business` 后立即正常
-        // （其余模型如 `qmodel_38max` 恰好不受影响，故早期排查易误判为
-        // 「该模型服务端故障」）。`agent` / `sec_scan` 等取值都能通。
-        //
-        // 源码依据：`MPi(A) { return A === 'sec_scan' ? 'security' : 'default' }`
-        // —— 服务端按 `business.type` 选路由池，缺字段会走异常分支。
-        business: { type: 'agent' },
-      })
+      // 准备好的请求是纯数据（url/headers/body 字符串），返回时 wasm context
+      // 已经没用了 —— 必须在 finally 里释放，否则它的分配每请求泄漏一次（#826）。
+      try {
+        return client.prepareInfer({
+          modelKey: options.model,
+          userText,
+          ...(systemText !== undefined ? { systemText } : {}),
+          isReasoning: fallback?.supportsThinking ?? false,
+          history,
+          // 工具定义：这是模型**唯一**能学到函数 schema 的通道，
+          // 缺了它模型只能用正文 XML 臆造调用（真实缺陷）。
+          tools,
+          ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+          ...(options.reasoningEffort !== undefined ? { reasoningEffort: options.reasoningEffort } : {}),
+          ...(fallback?.supportsImage !== undefined ? { isVl: fallback.supportsImage } : {}),
+          // 官方 `model_config` 的 display_name / max_input_tokens 必须带上。
+          ...(fallback?.name !== undefined ? { displayName: fallback.name } : {}),
+          ...(fallback?.contextWindow !== undefined ? { maxInputTokens: fallback.contextWindow } : {}),
+          // ⚠️ **`business` 必填**，否则服务端把请求路由到错误的后端节点。
+          //
+          // 实测（2026-09-20）：不带 `business` 时 `qfmodel`（Qwen3.8-Flash）
+          // 恒落到故障节点 `oa_qwen-plus-2025-04-28` 并返回
+          // `[FAIL]node:... msg:Execution failed`；补上 `business` 后立即正常
+          // （其余模型如 `qmodel_38max` 恰好不受影响，故早期排查易误判为
+          // 「该模型服务端故障」）。`agent` / `sec_scan` 等取值都能通。
+          //
+          // 源码依据：`MPi(A) { return A === 'sec_scan' ? 'security' : 'default' }`
+          // —— 服务端按 `business.type` 选路由池，缺字段会走异常分支。
+          business: { type: 'agent' },
+        })
+      } finally {
+        client.dispose()
+      }
     }
 
     // 3. 发送（⚠️ 头必须原样透传：Authorization 是 WASM 生成的
@@ -919,6 +934,9 @@ export class QoderAdapter extends LlmAdapter {
         // `message` 那个 JSON 字符串里（见 `parseQoderQueueError`）。
         const errorText = await response.text().catch(() => '')
         const queueInfo = parseQoderQueueError(errorText)
+        // `pricingUrl` 只在错误对象里出现，解析失败就是 undefined，判据自然不成立。
+        let errorBody: unknown
+        try { errorBody = JSON.parse(errorText) } catch { errorBody = undefined }
 
         if (queueInfo !== undefined) {
           await retryQueuedRequest(queueInfo)
@@ -930,7 +948,13 @@ export class QoderAdapter extends LlmAdapter {
         // 这条与 SSE 层那条**必须都有**：Qoder 的额度错误实测走 SSE 通道
         // （HTTP 200），但若哪天服务端改成用 HTTP 状态码下发，只处理一条就会漏。
         // 两处调用**同一个** `switchAccountOnQuota`，不会漂移。
-        if (isBillingBusinessCode(response.status) || looksLikeBillingError(errorText)) {
+        //
+        // 判据有三种形态，都要认（issue #721 补齐后两种）：
+        //   - 业务码 `110`（计费日额度）或 `112`（套餐/模型额度）；
+        //   - 明确的 billing 文案；
+        //   - 错误体里带 `pricingUrl` —— 这是 Qoder CN「去购买」引导页的形态，
+        //     没有码也没有上述文案，只认前两者时死号永远不被标记。
+        if (isBillingBusinessCode(response.status) || looksLikeBillingError(errorText) || hasPricingHint(errorBody)) {
           const switched = await this.switchAccountOnQuota(options, triedAccounts, activeAccountId)
           if (switched !== undefined) {
             credential = switched.credential
