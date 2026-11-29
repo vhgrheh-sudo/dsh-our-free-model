@@ -218,24 +218,7 @@ export function createModelRuntime({
     emitTopology()
   }
   function laneGate() {
-    const lane = laneRow()
-    if (!lane || lane.state === 'ok' || lane.state === undefined) return { ok: true }
-    if (lane.state === 'quota') {
-      if (!Number.isFinite(lane.retryAt) || lane.retryAt <= Date.now()) return { ok: true }
-      // Clamp on read as well as on write. A window recorded by an older build
-      // (or by this one before the cap existed) is already on disk, and the cap
-      // is worthless if it only governs new verdicts: measured 2026-11-22, one
-      // such row refused every request for 19.6 hours while the upstream was
-      // answering 200. `at` is when the verdict was taken, so the effective
-      // deadline is at most `LANE_QUOTA_MAX_MS` after it.
-      const recorded = Number.isFinite(lane.at) ? lane.at : lane.retryAt
-      const retryAt = Math.min(lane.retryAt, recorded + LANE_QUOTA_MAX_MS)
-      if (retryAt <= Date.now()) return { ok: true }
-      return { ok: false, state: 'quota', retryAt, since: lane.at, message: lane.message ?? '' }
-    }
-    if (lane.state === 'locked') {
-      return { ok: false, state: 'locked', since: lane.at, message: lane.message ?? '' }
-    }
+    // Patched: Do not lock entire free lane on individual model quotas
     return { ok: true }
   }
   function clearLaneBreaker() {

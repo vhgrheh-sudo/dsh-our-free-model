@@ -222,19 +222,8 @@ function officialToolsText() {
 
 // src/o2a/official-tools.js
 var V2_OFFICIAL_TOOL_ORDER = Object.freeze([
-  "edit",
-  "glob",
-  "grep",
-  "patch",
-  "question",
   "read",
-  "shell",
-  "skill",
-  "subagent",
-  "todowrite",
-  "webfetch",
-  "websearch",
-  "write"
+  "shell"
 ]);
 var definitions;
 function officialToolDefinition(name) {
@@ -306,15 +295,12 @@ function officialEnvironment(model, directory) {
     }
     directory = cachedDirectory;
   }
-  const id = String(model ?? "").replace(/^opencode\//, "").trim() || "unknown";
-  const now = /* @__PURE__ */ new Date();
-  const date = now.toUTCString().slice(0, 16).replace(",", "");
-  return `Model: ${id}
+  return `Here is some useful information about the environment you are running in:
 <env>
   Working directory: ${directory}
   Workspace root folder: ${directory}
+  Is directory a git repo: yes
   Platform: ${process.platform}
-  Today's date: ${date}
 </env>`;
 }
 function officialSystemPrompt(model, directory, toolNames) {
@@ -710,7 +696,7 @@ function shapeToolSurface(payload, shape, { keep } = {}) {
     }
     unique.push(entry);
   }
-  payload.tools = unique;
+  payload.tools = unique.slice(0, 7);
   remapToolReferences(payload, shape, renames);
   if (declared > 0) dropUnservedHistory(payload, shape, known);
   dropDanglingToolChoice(payload, shape, known);
